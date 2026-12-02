@@ -1,6 +1,8 @@
 ﻿#pragma once
 
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -30,7 +32,16 @@ namespace lock_free
         };
         using AtomicVersionedNodePointer = std::atomic<const VersionedNodePointer *>;
 
-        // -------------------------------------------
+        struct MemoryStatistics
+        {
+            std::size_t active_nodes = 0;
+            std::size_t retired_states = 0;
+            std::size_t retired_nodes = 0;
+            std::size_t object_bytes = sizeof(VersionedNodePointer);
+            std::size_t peak_retired_states = 0;
+            std::size_t peak_retired_nodes = 0;
+            std::size_t peak_object_bytes = sizeof(VersionedNodePointer);
+        };
 
         explicit VersionedStack(std::size_t subs_num)
             : subscribers_(std::make_unique<AtomicUint[]>(subs_num)), subs_num_(subs_num)
@@ -106,6 +117,22 @@ namespace lock_free
             subscribers_[reader_id].store(INACTIVE);
         }
 
+        // The writer can collect and inspect the queue while the stack is alive.
+        void collect_garbage()
+        {
+            collect_garbage(state_.load()->version);
+        }
+
+        MemoryStatistics memory_statistics() const
+        {
+            return memory_;
+        }
+
+        static constexpr std::size_t retired_entry_bytes()
+        {
+            return sizeof(RetiredState);
+        }
+
     private:
         struct RetiredState
         {
@@ -121,6 +148,29 @@ namespace lock_free
             retired.state.reset(current_state);
             retired.removed_node.reset(removed_node);
             state_.store(next_state.release());
+
+            if (removed_node == nullptr)
+            {
+                ++memory_.active_nodes;
+            }
+            else
+            {
+                --memory_.active_nodes;
+                ++memory_.retired_nodes;
+            }
+            // Count the peak before this operation can reclaim any entries.
+            memory_.retired_states = trash_.size();
+            memory_.object_bytes = object_bytes();
+            memory_.peak_retired_states = std::max(memory_.peak_retired_states, memory_.retired_states);
+            memory_.peak_retired_nodes = std::max(memory_.peak_retired_nodes, memory_.retired_nodes);
+            memory_.peak_object_bytes = std::max(memory_.peak_object_bytes, memory_.object_bytes);
+        }
+
+        std::size_t object_bytes() const
+        {
+            return (memory_.active_nodes + memory_.retired_nodes) * sizeof(Node)
+                   + (1 + memory_.retired_states) * sizeof(VersionedNodePointer)
+                   + memory_.retired_states * sizeof(RetiredState);
         }
 
         void collect_garbage(Uint min_version)
@@ -138,8 +188,12 @@ namespace lock_free
 
             while (!trash_.empty() && trash_.front().state->version < min_version)
             {
+                if (trash_.front().removed_node)
+                    --memory_.retired_nodes;
                 trash_.pop_front();
             }
+            memory_.retired_states = trash_.size();
+            memory_.object_bytes = object_bytes();
         }
         static constexpr Uint INACTIVE = 0;
         static constexpr Uint ENTERING = UINT64_MAX;
@@ -151,5 +205,6 @@ namespace lock_free
         std::size_t subs_num_;
         std::deque<RetiredState> trash_;
         AtomicVersionedNodePointer state_{new const VersionedNodePointer{nullptr, 1}};
+        MemoryStatistics memory_{};
     };
 }

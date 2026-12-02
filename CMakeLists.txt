@@ -14,3 +14,6 @@ target_include_directories(lock_free INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/src"
 
 add_executable(lock_free_demo main.cpp)
 target_link_libraries(lock_free_demo PRIVATE lock_free Threads::Threads)
+if(WIN32)
+    target_link_libraries(lock_free_demo PRIVATE psapi)
+endif()
